@@ -1,5 +1,6 @@
 package com.nyora.windows
 
+import com.nyora.windows.bridge.CatalogEntry
 import com.nyora.windows.bridge.NyoraHttpClient
 import com.sun.net.httpserver.HttpServer
 import kotlinx.coroutines.CancellationException
@@ -14,9 +15,68 @@ import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
+import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
 class DataDrivenCatalogueTest {
+    @Test
+    fun onboardingSelectionIsUnavailableWhenCatalogueIsEmpty() {
+        assertNull(
+            onboardingInstalledSourceIds(
+                entries = emptyList(),
+                selectedLanguages = emptySet(),
+                includeNsfw = false,
+            ),
+        )
+    }
+
+    @Test
+    fun onboardingSelectionIsUnavailableWhenEverySourceIsFilteredOut() {
+        assertNull(
+            onboardingInstalledSourceIds(
+                entries = listOf(catalogEntry("data:adult", "en", isNsfw = true)),
+                selectedLanguages = emptySet(),
+                includeNsfw = false,
+            ),
+        )
+    }
+
+    @Test
+    fun onboardingSelectionReturnsExactIdsForSelectedLanguages() {
+        val entries = listOf(
+            catalogEntry("data:english", "EN"),
+            catalogEntry("data:spanish", "es"),
+            catalogEntry("data:english-adult", "en", isNsfw = true),
+        )
+
+        assertEquals(
+            listOf("data:english"),
+            onboardingInstalledSourceIds(
+                entries = entries,
+                selectedLanguages = setOf("EN"),
+                includeNsfw = false,
+            ),
+        )
+    }
+
+    @Test
+    fun onboardingSelectionFallsBackToEveryEligibleSourceForUnavailableLanguage() {
+        val entries = listOf(
+            catalogEntry("data:english", "en"),
+            catalogEntry("data:spanish", "es"),
+            catalogEntry("data:adult", "ja", isNsfw = true),
+        )
+
+        assertEquals(
+            listOf("data:english", "data:spanish"),
+            onboardingInstalledSourceIds(
+                entries = entries,
+                selectedLanguages = setOf("fr"),
+                includeNsfw = false,
+            ),
+        )
+    }
+
     @Test
     fun invalidDraftDoesNotEnterAnUnrelatedPreferenceSnapshot() = runBlocking {
         val preferences = CataloguePreferenceState("https://example.com/accepted.json")
@@ -391,6 +451,17 @@ class DataDrivenCatalogueTest {
     )
 
     private data class CapturedRequest(val method: String, val path: String, val body: String)
+
+    private fun catalogEntry(id: String, lang: String, isNsfw: Boolean = false) = CatalogEntry(
+        id = id,
+        name = id,
+        lang = lang,
+        engine = "DataDriven",
+        contentType = "MANGA",
+        isBroken = false,
+        isInstalled = false,
+        isNsfw = isNsfw,
+    )
 
     private fun withServer(block: (String, MutableList<CapturedRequest>) -> Unit) {
         val requests = mutableListOf<CapturedRequest>()

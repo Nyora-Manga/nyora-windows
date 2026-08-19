@@ -1,5 +1,6 @@
 package com.nyora.windows
 
+import com.nyora.windows.bridge.CatalogEntry
 import kotlinx.coroutines.CancellationException
 import java.net.URI
 
@@ -14,6 +15,25 @@ object DataDrivenCatalogue {
             uri.scheme.equals("https", ignoreCase = true) && !uri.host.isNullOrBlank()
         }
     }
+}
+
+/**
+ * Resolve the exact installed-source set chosen during onboarding. A null result
+ * means there is no safe non-empty submission yet, so the UI must stay disabled.
+ */
+internal fun onboardingInstalledSourceIds(
+    entries: List<CatalogEntry>,
+    selectedLanguages: Set<String>,
+    includeNsfw: Boolean,
+): List<String>? {
+    val eligible = entries.filter { includeNsfw || !it.isNsfw }
+    if (eligible.isEmpty()) return null
+
+    val normalizedLanguages = selectedLanguages.mapTo(mutableSetOf()) { it.lowercase() }
+    val matching = eligible.filter {
+        normalizedLanguages.isEmpty() || it.lang.lowercase() in normalizedLanguages
+    }
+    return matching.ifEmpty { eligible }.map { it.id }
 }
 
 class CataloguePreferenceState(initialUrl: String) {

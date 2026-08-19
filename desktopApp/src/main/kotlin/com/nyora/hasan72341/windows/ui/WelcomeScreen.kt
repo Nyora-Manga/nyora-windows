@@ -44,6 +44,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.nyora.windows.AppState
 import com.nyora.windows.bridge.CatalogEntry
+import com.nyora.windows.onboardingInstalledSourceIds
 import com.nyora.windows.ui.theme.LocalNyoraAccent
 import com.nyora.windows.ui.theme.NyoraTokens
 import com.nyora.windows.ui.theme.glassCard
@@ -416,14 +417,17 @@ private fun PreferencesStage(
     val entries = state.catalogEntries
     val langOptions = remember(entries) { languageOptions(entries) }
 
-    // A source matches iff its language is selected (or no language filter is set)
-    // AND it passes the 18+ gate. Empty match ⇒ fall back to the 18+-only set so the
-    // shelf is never seeded empty.
-    fun matchedIds(): List<String> = entries
-        .filter { (selectedLangs.isEmpty() || selectedLangs.contains(it.lang.lowercase())) && (show18 || !it.isNsfw) }
-        .map { it.id }
-    val fallbackCount = entries.count { show18 || !it.isNsfw }
-    val addCount = matchedIds().size.takeIf { it > 0 } ?: fallbackCount
+    val onboardingSourceIds = onboardingInstalledSourceIds(
+        entries = entries,
+        selectedLanguages = selectedLangs.toSet(),
+        includeNsfw = show18,
+    )
+    val addCount = onboardingSourceIds?.size ?: 0
+    val submitLabel = when {
+        state.catalogLoading -> "Loading sources…"
+        onboardingSourceIds == null -> "Sources unavailable"
+        else -> cta
+    }
 
     Column(
         modifier = Modifier.widthIn(max = 460.dp).fillMaxHeight().padding(40.dp)
@@ -569,16 +573,18 @@ private fun PreferencesStage(
         Spacer(Modifier.height(20.dp))
         Button(
             onClick = {
-                state.hideNsfwSources = !show18
-                state.persistSettings()
-                var ids = matchedIds()
-                if (ids.isEmpty()) ids = entries.filter { show18 || !it.isNsfw }.map { it.id }
-                state.seedSources(ids)
-                onDone()
+                val ids = onboardingSourceIds
+                if (ids != null && !state.catalogLoading) {
+                    state.hideNsfwSources = !show18
+                    state.persistSettings()
+                    state.seedSources(ids)
+                    onDone()
+                }
             },
+            enabled = onboardingSourceIds != null && !state.catalogLoading,
             modifier = Modifier.fillMaxWidth().height(52.dp), shape = RoundedCornerShape(14.dp),
             colors = ButtonDefaults.buttonColors(containerColor = accent, contentColor = Color.White),
-        ) { Text(cta, fontWeight = FontWeight.SemiBold, fontSize = 15.sp) }
+        ) { Text(submitLabel, fontWeight = FontWeight.SemiBold, fontSize = 15.sp) }
         Spacer(Modifier.weight(1f))
     }
 }

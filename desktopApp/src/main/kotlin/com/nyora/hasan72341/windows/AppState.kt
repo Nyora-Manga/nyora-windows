@@ -114,6 +114,11 @@ class AppState(
     private val translator = MangaTranslator(File(configDir(), "cache/colorized-pages"))
     private data class ReaderAiJob(val id: Long, val job: Job)
 
+    // MUST be declared before init{} (which calls loadPrefs()): property initializers run in
+    // source order, so a Json defined lower in the class would be null when loadPrefs() reads it.
+    private val prefsJson = Json { ignoreUnknownKeys = true; isLenient = true; encodeDefaults = true }
+    private val appPrefsWriteMutex = Mutex()
+
     // ── Navigation ────────────────────────────────────────────────────────────
     var destination by mutableStateOf(NavDest.EXPLORE)
     var showDetails  by mutableStateOf(false)
@@ -2492,9 +2497,6 @@ class AppState(
                 .build()
             authHttp.newCall(req).execute().use { it.body!!.string() }
         }
-
-    private val prefsJson = Json { ignoreUnknownKeys = true; isLenient = true; encodeDefaults = true }
-    private val appPrefsWriteMutex = Mutex()
 
     @Serializable
     private data class AppPrefs(
