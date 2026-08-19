@@ -7,14 +7,28 @@ plugins {
     id("app.cash.sqldelight")
 }
 
-// Shared source lives in nyora-mac; this module compiles the JVM target only.
-val macSharedSrc: String = "${rootProject.projectDir}/nyora-shared/src"
+// Compile the sibling DataDriven runtime directly, rather than the legacy nested checkout.
+val dataDrivenRoot = rootProject.projectDir.resolve("../nyora-shared-datadriven")
+val sharedSrc = dataDrivenRoot.resolve("src").path
+val dataDrivenResDir = layout.buildDirectory.dir("generated/datadriven-res")
+
+val bundleDataDrivenCatalogue = tasks.register<Copy>("bundleDataDrivenCatalogue") {
+    from(
+        dataDrivenRoot.resolve("data/catalogue.json"),
+        dataDrivenRoot.resolve("data/blocked-sources.json"),
+    )
+    into(dataDrivenResDir.map { it.dir("nyora") })
+}
+
+tasks.matching { it.name == "jvmProcessResources" }.configureEach {
+    dependsOn(bundleDataDrivenCatalogue)
+}
 
 sqldelight {
     databases {
         create("NyoraDatabase") {
             packageName.set("com.nyora.hasan72341.shared.db")
-            srcDirs.from(file("$macSharedSrc/commonMain/sqldelight"))
+            srcDirs.from(file("$sharedSrc/commonMain/sqldelight"))
         }
     }
 }
@@ -23,10 +37,14 @@ kotlin {
     jvmToolchain(17)
     jvm()
 
+    compilerOptions {
+        freeCompilerArgs.add("-Xnon-local-break-continue")
+    }
+
     sourceSets {
         val commonMain by getting {
-            kotlin.srcDirs("$macSharedSrc/commonMain/kotlin")
-            resources.srcDirs("$macSharedSrc/commonMain/resources")
+            kotlin.srcDirs("$sharedSrc/commonMain/kotlin")
+            resources.srcDirs("$sharedSrc/commonMain/resources")
             dependencies {
                 implementation("org.jetbrains.kotlinx:kotlinx-coroutines-core:1.10.2")
                 implementation("org.jetbrains.kotlinx:kotlinx-serialization-json:1.9.0")
@@ -38,8 +56,12 @@ kotlin {
             }
         }
         val jvmMain by getting {
-            kotlin.srcDirs("$macSharedSrc/jvmMain/kotlin")
-            resources.srcDirs("$macSharedSrc/jvmMain/resources")
+            kotlin.srcDirs(
+                "$sharedSrc/jvmMain/kotlin",
+                dataDrivenRoot.resolve("data/engine").path,
+                dataDrivenRoot.resolve("data/src/main/kotlin").path,
+            )
+            resources.srcDirs("$sharedSrc/jvmMain/resources", dataDrivenResDir)
             dependencies {
                 implementation("org.jetbrains.kotlinx:kotlinx-coroutines-swing:1.10.2")
                 // GraalVM dropped — JS evaluation stubbed in KotatsuLoaderContext to keep
@@ -48,6 +70,7 @@ kotlin {
                 // OkHttp 5 — aligned with kotatsu-parsers-redo (which targets OkHttp 5).
                 implementation("com.squareup.okhttp3:okhttp:5.1.0")
                 implementation("com.squareup.okhttp3:okhttp-dnsoverhttps:5.1.0")
+                implementation("org.jsoup:jsoup:1.21.2")
                 // Native Kotatsu parsers (kotatsu-parsers-redo) — the in-process parser engine.
                 // org.json is provided explicitly (the desktop JVM, unlike Android, has no built-in org.json).
                 implementation("com.github.clquwu:kotatsu-parsers-redo:59c033ecfd")
