@@ -2,6 +2,7 @@ package com.nyora.windows
 
 import com.nyora.windows.bridge.NyoraHttpClient
 import com.sun.net.httpserver.HttpServer
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.jsonArray
@@ -12,9 +13,66 @@ import java.net.InetSocketAddress
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
+import kotlin.test.assertFalse
 import kotlin.test.assertTrue
 
 class DataDrivenCatalogueTest {
+    @Test
+    fun invalidDraftDoesNotEnterAnUnrelatedPreferenceSnapshot() = runBlocking {
+        val preferences = CataloguePreferenceState("https://example.com/accepted.json")
+        preferences.editDraft("not a URL")
+        val workflow = preferenceWorkflow(preferences)
+
+        val result = workflow.apply(preferences.draftUrl)
+
+        assertEquals(
+            CatalogueApplyResult.Rejected("Enter a valid HTTPS catalogue URL."),
+            result,
+        )
+        assertEquals("https://example.com/accepted.json", preferences.urlForPreferenceSnapshot())
+    }
+
+    @Test
+    fun helperRejectedDraftDoesNotEnterAnUnrelatedPreferenceSnapshot() = runBlocking {
+        val preferences = CataloguePreferenceState("https://example.com/accepted.json")
+        preferences.editDraft("https://example.com/rejected.json")
+        val workflow = preferenceWorkflow(
+            preferences = preferences,
+            replaceCatalogue = { throw IOException("helper rejected catalogue") },
+        )
+
+        val result = workflow.apply(preferences.draftUrl)
+
+        assertEquals(
+            CatalogueApplyResult.Rejected("Catalogue update failed: helper rejected catalogue"),
+            result,
+        )
+        assertEquals("https://example.com/accepted.json", preferences.urlForPreferenceSnapshot())
+    }
+
+    @Test
+    fun persistedAcceptedUrlAdvancesFuturePreferenceSnapshots() = runBlocking {
+        val preferences = CataloguePreferenceState("https://example.com/accepted.json")
+        preferences.editDraft(" https://example.com/new.json ")
+        val persisted = mutableListOf<String>()
+        val workflow = preferenceWorkflow(
+            preferences = preferences,
+            persistUrl = {
+                assertEquals(
+                    "https://example.com/accepted.json",
+                    preferences.urlForPreferenceSnapshot(),
+                )
+                persisted += it
+            },
+        )
+
+        val result = workflow.apply(preferences.draftUrl)
+
+        assertEquals(CatalogueApplyResult.Applied("https://example.com/new.json"), result)
+        assertEquals(listOf("https://example.com/new.json"), persisted)
+        assertEquals("https://example.com/new.json", preferences.urlForPreferenceSnapshot())
+    }
+
     @Test
     fun validatesOnlyTrimmedHttpsUrlsWithAHost() {
         val cases = listOf(
@@ -81,6 +139,256 @@ class DataDrivenCatalogueTest {
 
         assertEquals(listOf("/redirect-error"), requests.map { it.path })
     }
+
+    @Test
+    fun invalidCatalogueUrlIsRejectedWithoutSideEffects() = runBlocking {
+        val events = mutableListOf<String>()
+        val workflow = catalogueWorkflow(events)
+
+        val result = workflow.apply("http://example.com/catalogue.json")
+
+        assertEquals(
+            CatalogueApplyResult.Rejected("Enter a valid HTTPS catalogue URL."),
+            result,
+        )
+        assertEquals(emptyList(), events)
+    }
+
+    @Test
+    fun helperRejectionDoesNotPersistOrReload() = runBlocking {
+        val events = mutableListOf<String>()
+        val workflow = catalogueWorkflow(
+            events = events,
+            replaceCatalogue = { throw IOException("helper rejected catalogue") },
+        )
+
+        val result = workflow.apply(" https://example.com/rejected.json ")
+
+        assertEquals(
+            CatalogueApplyResult.Rejected("Catalogue update failed: helper rejected catalogue"),
+            result,
+        )
+        assertEquals(
+            listOf("replace:https://example.com/rejected.json"),
+            events,
+        )
+    }
+
+    @Test
+    fun acceptedCatalogueIsPersistedThenReloadsSourcesAndCatalogue() = runBlocking {
+        val events = mutableListOf<String>()
+        val workflow = catalogueWorkflow(events)
+
+        val result = workflow.apply(" https://example.com/accepted.json ")
+
+        assertEquals(
+            CatalogueApplyResult.Applied("https://example.com/accepted.json"),
+            result,
+        )
+        assertEquals(
+            listOf(
+                "replace:https://example.com/accepted.json",
+                "persist:https://example.com/accepted.json",
+                "reload:sources",
+                "reload:catalogue",
+            ),
+            events,
+        )
+    }
+
+    @Test
+    fun acceptedCatalogueRemainsSavedWhenRefreshIsIncomplete() = runBlocking {
+        val events = mutableListOf<String>()
+        val workflow = catalogueWorkflow(
+            events = events,
+            reloadSources = { throw IOException("source refresh failed") },
+            reloadCatalogue = { throw IOException("catalogue refresh failed") },
+        )
+
+        val result = workflow.apply("https://example.com/saved.json")
+
+        assertEquals(
+            CatalogueApplyResult.SavedRefreshIncomplete(
+                url = "https://example.com/saved.json",
+                message = "Catalogue saved, but refresh was incomplete: " +
+                    "source refresh failed; catalogue refresh failed",
+            ),
+            result,
+        )
+        assertEquals(
+            listOf(
+                "replace:https://example.com/saved.json",
+                "persist:https://example.com/saved.json",
+                "reload:sources",
+                "reload:catalogue",
+            ),
+            events,
+        )
+    }
+
+    @Test
+    fun acceptedCatalogueStillReloadsWhenUrlPersistenceFails() = runBlocking {
+        val events = mutableListOf<String>()
+        val preferences = CataloguePreferenceState("https://example.com/previous.json")
+        val workflow = catalogueWorkflow(
+            events = events,
+            persistUrl = { url ->
+                preferences.persistAccepted(url) {
+                    throw IOException("preferences are read-only")
+                }
+            },
+        )
+
+        val result = workflow.apply("https://example.com/accepted-not-saved.json")
+
+        assertEquals(
+            CatalogueApplyResult.AcceptedPersistenceFailed(
+                url = "https://example.com/accepted-not-saved.json",
+                message = "Catalogue accepted, but its URL could not be saved: preferences are read-only",
+            ),
+            result,
+        )
+        assertEquals(
+            listOf(
+                "replace:https://example.com/accepted-not-saved.json",
+                "persist:https://example.com/accepted-not-saved.json",
+                "reload:sources",
+                "reload:catalogue",
+            ),
+            events,
+        )
+        assertEquals("https://example.com/accepted-not-saved.json", preferences.draftUrl)
+        assertEquals("https://example.com/previous.json", preferences.urlForPreferenceSnapshot())
+    }
+
+    @Test
+    fun cancellationDuringReplacePropagatesWithoutPersistOrReload() = runBlocking {
+        val events = mutableListOf<String>()
+        val workflow = catalogueWorkflow(
+            events = events,
+            replaceCatalogue = { throw CancellationException("replace cancelled") },
+        )
+
+        val error = assertFailsWith<CancellationException> {
+            workflow.apply("https://example.com/catalogue.json")
+        }
+
+        assertEquals("replace cancelled", error.message)
+        assertEquals(listOf("replace:https://example.com/catalogue.json"), events)
+    }
+
+    @Test
+    fun cancellationDuringPersistencePropagatesWithoutReload() = runBlocking {
+        val events = mutableListOf<String>()
+        val workflow = catalogueWorkflow(
+            events = events,
+            persistUrl = { throw CancellationException("persist cancelled") },
+        )
+
+        val error = assertFailsWith<CancellationException> {
+            workflow.apply("https://example.com/catalogue.json")
+        }
+
+        assertEquals("persist cancelled", error.message)
+        assertEquals(
+            listOf(
+                "replace:https://example.com/catalogue.json",
+                "persist:https://example.com/catalogue.json",
+            ),
+            events,
+        )
+    }
+
+    @Test
+    fun cancellationDuringEitherRefreshPropagatesWithoutLaterOperations() = runBlocking {
+        val cases = listOf(
+            "sources" to listOf(
+                "replace:https://example.com/catalogue.json",
+                "persist:https://example.com/catalogue.json",
+                "reload:sources",
+            ),
+            "catalogue" to listOf(
+                "replace:https://example.com/catalogue.json",
+                "persist:https://example.com/catalogue.json",
+                "reload:sources",
+                "reload:catalogue",
+            ),
+        )
+
+        cases.forEach { (phase, expectedEvents) ->
+            val events = mutableListOf<String>()
+            val workflow = catalogueWorkflow(
+                events = events,
+                reloadSources = {
+                    if (phase == "sources") throw CancellationException("sources cancelled")
+                },
+                reloadCatalogue = {
+                    if (phase == "catalogue") throw CancellationException("catalogue cancelled")
+                },
+            )
+
+            val error = assertFailsWith<CancellationException> {
+                workflow.apply("https://example.com/catalogue.json")
+            }
+
+            assertEquals("$phase cancelled", error.message)
+            assertEquals(expectedEvents, events, phase)
+        }
+    }
+
+    @Test
+    fun applySessionResetsBusyAfterCancellationAndRejectsDuplicateStarts() = runBlocking {
+        val busyEvents = mutableListOf<Boolean>()
+        val session = CatalogueApplySession(
+            applyCatalogue = { throw CancellationException("apply cancelled") },
+            onUpdatingChanged = { busyEvents += it },
+        )
+
+        assertTrue(session.tryBegin())
+        assertFalse(session.tryBegin())
+        assertFailsWith<CancellationException> {
+            session.runStarted("https://example.com/catalogue.json")
+        }
+
+        assertFalse(session.isUpdating)
+        assertEquals(listOf(true, false), busyEvents)
+    }
+
+    private fun catalogueWorkflow(
+        events: MutableList<String>,
+        replaceCatalogue: suspend (String) -> Unit = {},
+        persistUrl: suspend (String) -> Unit = {},
+        reloadSources: suspend () -> Unit = {},
+        reloadCatalogue: suspend () -> Unit = {},
+    ) = CatalogueApplyWorkflow(
+        replaceCatalogue = { url ->
+            events += "replace:$url"
+            replaceCatalogue(url)
+        },
+        persistUrl = { url ->
+            events += "persist:$url"
+            persistUrl(url)
+        },
+        reloadSources = {
+            events += "reload:sources"
+            reloadSources()
+        },
+        reloadCatalogue = {
+            events += "reload:catalogue"
+            reloadCatalogue()
+        },
+    )
+
+    private fun preferenceWorkflow(
+        preferences: CataloguePreferenceState,
+        replaceCatalogue: suspend (String) -> Unit = {},
+        persistUrl: suspend (String) -> Unit = {},
+    ) = CatalogueApplyWorkflow(
+        replaceCatalogue = replaceCatalogue,
+        persistUrl = { url -> preferences.persistAccepted(url, persistUrl) },
+        reloadSources = {},
+        reloadCatalogue = {},
+    )
 
     private data class CapturedRequest(val method: String, val path: String, val body: String)
 

@@ -29,7 +29,6 @@ import com.nyora.windows.bridge.MangaPrefsDto
 import com.nyora.windows.bridge.NetworkSettingsDto
 import com.nyora.windows.bridge.NetworkSettingsResponse
 import com.nyora.windows.bridge.StatsResponse
-import com.nyora.windows.bridge.OtaStatusResponse
 import com.nyora.windows.bridge.SupabaseLocalDataResponse
 import com.nyora.windows.bridge.SupabaseOkResponse
 import com.nyora.windows.bridge.SupabaseStatusResponse
@@ -70,13 +69,14 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.jsonObject
-import kotlinx.serialization.json.jsonPrimitive
 import okhttp3.FormBody
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -84,7 +84,6 @@ import okhttp3.RequestBody.Companion.toRequestBody
 import okhttp3.MediaType.Companion.toMediaType
 import java.awt.Desktop
 import java.io.File
-import java.net.InetSocketAddress
 import java.net.URI
 import java.net.URLDecoder
 import java.net.URLEncoder
@@ -94,9 +93,7 @@ import java.nio.file.StandardCopyOption
 import java.security.MessageDigest
 import java.security.SecureRandom
 import java.util.Base64
-import java.util.concurrent.CompletableFuture
 import java.util.concurrent.TimeUnit
-import com.sun.net.httpserver.HttpServer
 
 enum class NavDest {
     EXPLORE, FAVOURITES, HISTORY, BOOKMARKS, UPDATES, LOCAL_FILES, DOWNLOADS, SETTINGS, STATS, SUGGESTIONS
@@ -109,9 +106,6 @@ enum class ExploreMode { POPULAR, LATEST, SEARCH }
 class AppState(
     val facade: NyoraFacade,
     val imageBaseUrl: String,
-    // Shared with the local helper server: keeps its source/content endpoints
-    // gated in lock-step with repositoryActive (airtight — even direct probes).
-    private val sourcesGate: java.util.concurrent.atomic.AtomicBoolean? = null,
 ) {
     val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
     val http = NyoraHttpClient(imageBaseUrl)
@@ -126,28 +120,6 @@ class AppState(
     var showReader   by mutableStateOf(false)
     var showCatalog  by mutableStateOf(false)
     var showGlobalSearch by mutableStateOf(false)
-
-    // ── Source repository (Windows) ─────────────────────────────────────────────
-    // No sources are active until a source-repository INDEX is added. The index is
-    // fetched from a user-supplied URL and its Ed25519 signature is verified against
-    // INDEX_PUBLIC_KEY before any source is exposed; the index itself declares which
-    // sources exist. An unsigned/forged index is rejected.
-    private val INDEX_PUBLIC_KEY =
-        "MCowBQYDK2VwAyEA8pus7Do8tcNQXYqb+sZQZh2XJ70Iz3Zi/iE25USROT0="
-    // Remote master switch (OTA). On launch the app fetches this signed config; if
-    // it says enabled, sources auto-activate for everyone — so the build can ship
-    // with sources off (demo only) for Store review and be enabled remotely later
-    // just by re-signing + updating this file. Signature verified with the same key.
-    private val REMOTE_CONFIG_URL =
-        "https://hasan72341.github.io/nyora-windows-parser/config.json"
-    var repositoryActive by mutableStateOf(false)
-        private set
-    var repositoryUrl    by mutableStateOf("")
-        private set
-    var repoLoading      by mutableStateOf(false)
-        private set
-    var repoError        by mutableStateOf<String?>(null)
-    private var repositorySourceIds: List<String> = emptyList()
 
     // ── Explore ───────────────────────────────────────────────────────────────
     var sources          by mutableStateOf<List<MangaSource>>(emptyList())
@@ -165,6 +137,30 @@ class AppState(
     var catalogLoading   by mutableStateOf(false)
     var catalogSearch    by mutableStateOf("")
     var catalogLang      by mutableStateOf("all")
+    private var cataloguePreferenceState = CataloguePreferenceState(DataDrivenCatalogue.DEFAULT_URL)
+    private var catalogueUrlDraft by mutableStateOf(cataloguePreferenceState.draftUrl)
+    var dataDrivenCatalogueUrl: String
+        get() = catalogueUrlDraft
+        set(value) {
+            catalogueUrlDraft = value
+            cataloguePreferenceState.editDraft(value)
+        }
+    var catalogueUpdating by mutableStateOf(false)
+        private set
+    var catalogueError by mutableStateOf<String?>(null)
+    private val catalogueApplySession by lazy {
+        CatalogueApplySession(
+            applyCatalogue = { requestedUrl ->
+                CatalogueApplyWorkflow(
+                    replaceCatalogue = { url -> http.replaceCatalogue(url) },
+                    persistUrl = { url -> persistDataDrivenCatalogueUrl(url) },
+                    reloadSources = { reloadSourcesNow() },
+                    reloadCatalogue = { reloadCatalogueNow() },
+                ).apply(requestedUrl)
+            },
+            onUpdatingChanged = { catalogueUpdating = it },
+        )
+    }
 
     // ── Global Search ─────────────────────────────────────────────────────────
     var globalQuery       by mutableStateOf("")
@@ -375,8 +371,6 @@ class AppState(
     var windowWidth     by mutableStateOf(winProps.getProperty("width")?.toIntOrNull() ?: 1280)
     var windowHeight    by mutableStateOf(winProps.getProperty("height")?.toIntOrNull() ?: 800)
     var windowMaximized by mutableStateOf(winProps.getProperty("maximized")?.toBoolean() ?: false)
-    var otaStatus       by mutableStateOf<OtaStatusResponse?>(null)
-    var otaBusy         by mutableStateOf(false)
 
     // ── "For You" feed (AniList trending, DIRECT external API) ───────────────────
     var anilistFeed        by mutableStateOf<List<AniListFeedMedia>>(emptyList())
@@ -471,153 +465,65 @@ class AppState(
         loadPrefs()
         loadTrackerLinks()
         loadSources()
+        loadCatalog()
         refreshLibrary()
-        checkRemoteActivation()
-    }
-
-    /**
-     * Fetch the signed remote config and auto-activate sources if it says enabled.
-     * Lets a shipped build stay locked (demo only) for Store review, then be enabled
-     * for everyone later just by re-signing + updating config.json — no app update.
-     * The config is Ed25519-verified against [INDEX_PUBLIC_KEY]; a missing / invalid
-     * / disabled config leaves the app locked. Never force-disables an already-active
-     * (manually-added) repository.
-     */
-    private fun checkRemoteActivation() {
-        if (repositoryActive) return
-        scope.launch {
-            val ids: List<String>? = withContext(Dispatchers.IO) {
-                runCatching {
-                    val conn = java.net.URI(REMOTE_CONFIG_URL).toURL().openConnection() as java.net.HttpURLConnection
-                    conn.connectTimeout = 8_000
-                    conn.readTimeout = 8_000
-                    conn.setRequestProperty("Accept", "application/json")
-                    val text = conn.inputStream.bufferedReader().use { it.readText() }
-                    val cfg = prefsJson.parseToJsonElement(text).jsonObject
-                    val dataB64 = cfg["data"]?.jsonPrimitive?.content ?: return@runCatching null
-                    val sigB64  = cfg["sig"]?.jsonPrimitive?.content ?: return@runCatching null
-                    val payloadBytes = java.util.Base64.getDecoder().decode(dataB64)
-                    if (!verifyIndexSignature(payloadBytes, sigB64)) return@runCatching null
-                    val payload = prefsJson.parseToJsonElement(String(payloadBytes, Charsets.UTF_8)).jsonObject
-                    val enabled = payload["enabled"]?.jsonPrimitive?.let {
-                        it.content == "true" || it.content == "1"
-                    } == true
-                    if (!enabled) return@runCatching null
-                    (payload["sources"] as? kotlinx.serialization.json.JsonArray)
-                        ?.mapNotNull { it.jsonPrimitive.content }
-                        ?.takeIf { it.isNotEmpty() } ?: listOf("*")
-                }.getOrNull()
-            }
-            if (ids != null && !repositoryActive) {
-                repositorySourceIds = ids
-                repositoryUrl = REMOTE_CONFIG_URL
-                repositoryActive = true
-                sourcesGate?.set(true)
-                savePrefs()
-                loadSources()
-                loadCatalog()
-            }
-        }
     }
 
     // ── Source management ─────────────────────────────────────────────────────
 
     fun loadSources() {
-        // No repository → no sources. Otherwise expose only the sources the signed
-        // index declared ("*" = the full built-in set).
-        if (!repositoryActive) { sources = emptyList(); return }
         scope.launch {
-            val all = withContext(Dispatchers.IO) { facade.listSources() }
-            sources = if (repositorySourceIds.contains("*")) all
-                      else all.filter { it.id in repositorySourceIds }
+            runCatching { reloadSourcesNow() }
+                .onFailure { showStatus("Source load failed: ${it.message}") }
         }
     }
 
     fun loadCatalog() {
-        if (!repositoryActive) { catalogEntries = emptyList(); catalogLoading = false; return }
         catalogLoading = true
         scope.launch {
-            runCatching {
-                val body = http.get("/sources/catalog")
-                val all = http.parse<CatalogResponse>(body).entries
-                catalogEntries = if (repositorySourceIds.contains("*")) all
-                                 else all.filter { it.id in repositorySourceIds }
-            }.onFailure { showStatus("Catalog load failed: ${it.message}") }
+            runCatching { reloadCatalogueNow() }
+                .onFailure { showStatus("Catalog load failed: ${it.message}") }
             catalogLoading = false
         }
     }
 
-    /**
-     * Add a source repository by its index URL. The URL is fetched and must return
-     * a signed index — `{"data": <base64 payload>, "sig": <base64 Ed25519 sig>}` —
-     * whose signature verifies against [INDEX_PUBLIC_KEY]. The payload declares the
-     * available sources (`{"v":1,"sources":[...]}`). Only a correctly-signed index
-     * activates sources; an unsigned or tampered index is rejected.
-     */
-    fun addSourceRepository(url: String) {
-        val trimmed = url.trim()
-        if (trimmed.isEmpty()) { repoError = "Enter a repository link."; return }
-        if (!trimmed.startsWith("http://") && !trimmed.startsWith("https://")) {
-            repoError = "Enter a valid http(s) link."; return
-        }
-        repoLoading = true
-        repoError = null
-        scope.launch {
-            val ids: List<String>? = withContext(Dispatchers.IO) {
-                runCatching {
-                    val conn = java.net.URI(trimmed).toURL().openConnection() as java.net.HttpURLConnection
-                    conn.connectTimeout = 12_000
-                    conn.readTimeout = 12_000
-                    conn.setRequestProperty("Accept", "application/json")
-                    val text = conn.inputStream.bufferedReader().use { it.readText() }
-                    val index = prefsJson.parseToJsonElement(text).jsonObject
-                    val dataB64 = index["data"]?.jsonPrimitive?.content ?: return@runCatching null
-                    val sigB64  = index["sig"]?.jsonPrimitive?.content ?: return@runCatching null
-                    val payloadBytes = java.util.Base64.getDecoder().decode(dataB64)
-                    if (!verifyIndexSignature(payloadBytes, sigB64)) return@runCatching null
-                    val payload = prefsJson.parseToJsonElement(String(payloadBytes, Charsets.UTF_8)).jsonObject
-                    (payload["sources"] as? kotlinx.serialization.json.JsonArray)
-                        ?.mapNotNull { it.jsonPrimitive.content }
-                        ?.takeIf { it.isNotEmpty() }
-                }.getOrNull()
-            }
-            repoLoading = false
-            if (ids != null) {
-                repositorySourceIds = ids
-                repositoryUrl = trimmed
-                repositoryActive = true
-                sourcesGate?.set(true)   // open the helper's source endpoints
-                savePrefs()
-                loadSources()
-                loadCatalog()
-                showStatus("Sources enabled.")
-            } else {
-                repoError = "Couldn't verify that repository link."
-            }
-        }
+    private suspend fun reloadSourcesNow() {
+        sources = withContext(Dispatchers.IO) { facade.listSources() }
     }
 
-    /** Ed25519-verify [sigB64] over [data] using the embedded public key. */
-    private fun verifyIndexSignature(data: ByteArray, sigB64: String): Boolean = runCatching {
-        val keyBytes = java.util.Base64.getDecoder().decode(INDEX_PUBLIC_KEY)
-        val pub = java.security.KeyFactory.getInstance("Ed25519")
-            .generatePublic(java.security.spec.X509EncodedKeySpec(keyBytes))
-        val sig = java.security.Signature.getInstance("Ed25519")
-        sig.initVerify(pub)
-        sig.update(data)
-        sig.verify(java.util.Base64.getDecoder().decode(sigB64))
-    }.getOrDefault(false)
+    private suspend fun reloadCatalogueNow() {
+        val body = http.get("/sources/catalog")
+        catalogEntries = http.parse<CatalogResponse>(body).entries
+    }
 
-    /** Remove the repository (sources go inactive; the link can be re-added). */
-    fun removeSourceRepository() {
-        repositoryActive = false
-        sourcesGate?.set(false)   // close the helper's source endpoints
-        repositorySourceIds = emptyList()
-        repositoryUrl = ""
-        sources = emptyList()
-        catalogEntries = emptyList()
-        activeSource = null
-        savePrefs()
+    fun applyDataDrivenCatalogue() {
+        if (!catalogueApplySession.tryBegin()) return
+        catalogueError = null
+        val requestedUrl = dataDrivenCatalogueUrl
+        scope.launch(start = CoroutineStart.UNDISPATCHED) {
+            try {
+                val result = catalogueApplySession.runStarted(requestedUrl)
+                when (result) {
+                    is CatalogueApplyResult.Rejected -> catalogueError = result.message
+                    is CatalogueApplyResult.Applied -> {
+                        dataDrivenCatalogueUrl = result.url
+                        showStatus("DataDriven catalogue updated.")
+                    }
+                    is CatalogueApplyResult.SavedRefreshIncomplete -> {
+                        dataDrivenCatalogueUrl = result.url
+                        catalogueError = result.message
+                    }
+                    is CatalogueApplyResult.AcceptedPersistenceFailed -> {
+                        dataDrivenCatalogueUrl = result.url
+                        catalogueError = result.message
+                    }
+                }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (error: Exception) {
+                catalogueError = "Catalogue was accepted, but its URL could not be saved: ${error.message}"
+            }
+        }
     }
 
     fun installSource(id: String) {
@@ -647,29 +553,16 @@ class AppState(
         }
     }
 
-    /**
-     * Seed the installed shelf from the onboarding / preferences step: install
-     * every catalog [ids] entry that isn't already installed, in one coroutine,
-     * then refresh once. Best-effort — a failed install is skipped so one bad
-     * source can't abort the whole seed. Never leaves the shelf empty because the
-     * caller falls back to the 18+-only set when the language filter matches none.
-     */
     fun seedSources(ids: List<String>) {
-        if (ids.isEmpty()) return
         scope.launch {
-            val alreadyInstalled = sources.filter { it.isInstalled }.map { it.id }.toSet()
-            val todo = ids.filter { it !in alreadyInstalled }
-            withContext(Dispatchers.IO) {
-                todo.forEach { id ->
-                    runCatching { http.post("/sources/install?id=${URLEncoder.encode(id, "UTF-8")}") }
-                }
-            }
-            loadSources()
-            val want = ids.toSet()
-            catalogEntries = catalogEntries.map {
-                if (it.id in want) it.copy(isInstalled = true) else it
-            }
-            if (todo.isNotEmpty()) showStatus("Added ${todo.size} source${if (todo.size == 1) "" else "s"}.")
+            runCatching {
+                http.setInstalledSources(ids)
+                val sourceRefresh = runCatching { reloadSourcesNow() }
+                val catalogueRefresh = runCatching { reloadCatalogueNow() }
+                sourceRefresh.getOrThrow()
+                catalogueRefresh.getOrThrow()
+                showStatus("Source selection updated.")
+            }.onFailure { showStatus("Source selection failed: ${it.message}") }
         }
     }
 
@@ -1977,11 +1870,11 @@ class AppState(
             confirmBeforeQuit    = dto.confirmBeforeQuit
             // Advanced
             appLocale            = dto.appLocale
-            // Source repository
-            repositoryActive     = dto.repositoryActive
-            repositoryUrl        = dto.repositoryUrl
-            repositorySourceIds  = dto.repositorySourceIds
-            sourcesGate?.set(repositoryActive)
+            val persistedCatalogueUrl =
+                DataDrivenCatalogue.validatedUrl(dto.dataDrivenCatalogueUrl)
+                    ?: DataDrivenCatalogue.DEFAULT_URL
+            cataloguePreferenceState = CataloguePreferenceState(persistedCatalogueUrl)
+            catalogueUrlDraft = persistedCatalogueUrl
 
             if (hasLegacyByokKey) {
                 if (!scrubLegacyByokApiKey(f, root)) {
@@ -2020,56 +1913,70 @@ class AppState(
     }.getOrDefault(false)
 
     private fun savePrefs() {
-        scope.launch(Dispatchers.IO) {
+        val dto = currentAppPrefs()
+        scope.launch {
             runCatching {
-                val dir = configDir()
-                if (!dir.exists()) dir.mkdirs()
-                val dto = AppPrefs(
-                    appearance = appearance.name,
-                    accent = accent.name,
-                    anilistToken = anilistToken,
-                    syncToken = syncToken,
-                    cloudEmail = cloudEmail,
-                    syncServerUrl = syncServerUrl,
-                    // Reader
-                    defaultReaderMode = defaultReaderMode.name,
-                    autoDetectReaderMode = autoDetectReaderMode,
-                    readerBackground = readerBackground,
-                    showZoomButtons = showZoomButtons,
-                    twoPageLandscape = twoPageLandscape,
-                    webtoonSidePadding = webtoonSidePadding,
-                    autoHideControls = autoHideControls,
-                    autoScrollLevel = autoScrollLevel,
-                    keepScreenOn = keepScreenOn,
-                    descriptionCollapse = descriptionCollapse,
-                    gridSize = gridSize,
-                    // Library / History
-                    historyRetentionDays = historyRetentionDays,
-                    groupHistoryByDate = groupHistoryByDate,
-                    historySortOrder = historySortOrder,
-                    hideNsfwSources = hideNsfwSources,
-                    // Translation
-                    instantTranslate = instantTranslate,
-                    translateTarget = translateTarget,
-                    translateLangs = translateLangs,
-                    // AI refinement
-                    aiMode = aiMode.name,
-                    byokBaseUrl = byokBaseUrl,
-                    byokModel = byokModel,
-                    // Privacy
-                    incognito = incognito,
-                    confirmBeforeQuit = confirmBeforeQuit,
-                    // Advanced
-                    appLocale = appLocale,
-                    // Source repository
-                    repositoryActive = repositoryActive,
-                    repositoryUrl = repositoryUrl,
-                    repositorySourceIds = repositorySourceIds,
-                )
-                prefsFile().writeText(prefsJson.encodeToString(AppPrefs.serializer(), dto))
+                appPrefsWriteMutex.withLock {
+                    val currentCatalogue = cataloguePreferenceState.urlForPreferenceSnapshot()
+                    withContext(Dispatchers.IO) {
+                        writeAppPrefsFile(dto.copy(dataDrivenCatalogueUrl = currentCatalogue))
+                    }
+                }
             }
         }
     }
+
+    private suspend fun persistDataDrivenCatalogueUrl(url: String) {
+        dataDrivenCatalogueUrl = url
+        appPrefsWriteMutex.withLock {
+            cataloguePreferenceState.persistAccepted(url) { acceptedUrl ->
+                val dto = currentAppPrefs(dataDrivenCatalogueUrl = acceptedUrl)
+                withContext(Dispatchers.IO) { writeAppPrefsFile(dto) }
+            }
+        }
+    }
+
+    private fun writeAppPrefsFile(dto: AppPrefs) {
+        val dir = configDir()
+        if (!dir.exists()) dir.mkdirs()
+        prefsFile().writeText(prefsJson.encodeToString(AppPrefs.serializer(), dto))
+    }
+
+    private fun currentAppPrefs(
+        dataDrivenCatalogueUrl: String = cataloguePreferenceState.urlForPreferenceSnapshot(),
+    ) = AppPrefs(
+        appearance = appearance.name,
+        accent = accent.name,
+        anilistToken = anilistToken,
+        syncToken = syncToken,
+        cloudEmail = cloudEmail,
+        syncServerUrl = syncServerUrl,
+        defaultReaderMode = defaultReaderMode.name,
+        autoDetectReaderMode = autoDetectReaderMode,
+        readerBackground = readerBackground,
+        showZoomButtons = showZoomButtons,
+        twoPageLandscape = twoPageLandscape,
+        webtoonSidePadding = webtoonSidePadding,
+        autoHideControls = autoHideControls,
+        autoScrollLevel = autoScrollLevel,
+        keepScreenOn = keepScreenOn,
+        descriptionCollapse = descriptionCollapse,
+        gridSize = gridSize,
+        historyRetentionDays = historyRetentionDays,
+        groupHistoryByDate = groupHistoryByDate,
+        historySortOrder = historySortOrder,
+        hideNsfwSources = hideNsfwSources,
+        instantTranslate = instantTranslate,
+        translateTarget = translateTarget,
+        translateLangs = translateLangs,
+        aiMode = aiMode.name,
+        byokBaseUrl = byokBaseUrl,
+        byokModel = byokModel,
+        incognito = incognito,
+        confirmBeforeQuit = confirmBeforeQuit,
+        appLocale = appLocale,
+        dataDrivenCatalogueUrl = dataDrivenCatalogueUrl,
+    )
 
     // ── Stats ───────────────────────────────────────────────────────────────────
 
@@ -2484,30 +2391,6 @@ class AppState(
     private suspend fun fetchCloudSyncStatus(): SupabaseStatusResponse =
         prefsJson.decodeFromString(http.get("/supabase/status"))
 
-    fun refreshOtaStatus() {
-        scope.launch {
-            runCatching {
-                otaStatus = prefsJson.decodeFromString<OtaStatusResponse>(http.get("/ota/status"))
-            }.onFailure { showStatus("Parser status check failed: ${it.message}") }
-        }
-    }
-
-    fun otaCheckNow() {
-        if (otaBusy) return
-        scope.launch {
-            otaBusy = true
-            runCatching {
-                otaStatus = prefsJson.decodeFromString<OtaStatusResponse>(http.post("/ota/check"))
-                val st = otaStatus
-                if (st != null && st.isActive && st.otaVersion > st.bundledVersion)
-                    showStatus("Parsers updated to v${st.otaVersion}. Restart to apply.")
-                else
-                    showStatus("Parsers are up to date.")
-            }.onFailure { showStatus("Parser update check failed: ${it.message}") }
-            otaBusy = false
-        }
-    }
-
     private fun requireSupabaseOk(raw: String, fallback: String) {
         val resp = prefsJson.decodeFromString<SupabaseOkResponse>(raw)
         if (!resp.ok) error(resp.error.ifBlank { fallback })
@@ -2611,6 +2494,7 @@ class AppState(
         }
 
     private val prefsJson = Json { ignoreUnknownKeys = true; isLenient = true; encodeDefaults = true }
+    private val appPrefsWriteMutex = Mutex()
 
     @Serializable
     private data class AppPrefs(
@@ -2650,10 +2534,7 @@ class AppState(
         val confirmBeforeQuit: Boolean = false,
         // Advanced
         val appLocale: String = "auto",
-        // Source repository (Windows): inactive until a signed index is added.
-        val repositoryActive: Boolean = false,
-        val repositoryUrl: String = "",
-        val repositorySourceIds: List<String> = emptyList(),
+        val dataDrivenCatalogueUrl: String = DataDrivenCatalogue.DEFAULT_URL,
     )
 
     @Serializable

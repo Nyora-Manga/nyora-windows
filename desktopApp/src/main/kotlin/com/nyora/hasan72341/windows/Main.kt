@@ -24,10 +24,6 @@ import com.nyora.windows.ui.theme.WindowsNative
 import com.nyora.hasan72341.shared.HelperMain
 import com.nyora.hasan72341.shared.scrobbling.DesktopOAuthCallbacks
 import com.nyora.hasan72341.shared.scrobbling.DesktopUrlScheme
-import com.nyora.hasan72341.shared.data.ExtensionInstaller
-import com.nyora.hasan72341.shared.data.SourceCatalogClient
-import com.nyora.hasan72341.shared.proxy.NyoraRestServer
-import com.nyora.hasan72341.shared.reader.PageImageLoader
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.distinctUntilChanged
@@ -56,26 +52,8 @@ fun main(args: Array<String>) {
     // sign-in fails with "Supabase sync unavailable"). Matches the mac helper, the
     // linux desktop app, and the deployable web server — one bootstrap everywhere.
     val boot = HelperMain.bootstrap()
-    val facade = boot.facade
-    val networkConfig = boot.networkConfig
-
-    // Start the REST server in-process. The image proxy endpoint requires it,
-    // and keeping the same HTTP surface means future CLI / remote clients work too.
-    // Source availability gate: the local helper serves NO sources/content until
-    // a signed source-repository index is added (see AppState.addSourceRepository).
-    // Starts closed so a fresh install / direct localhost probe exposes nothing.
-    val sourcesGate = java.util.concurrent.atomic.AtomicBoolean(false)
-    val server = NyoraRestServer(
-        facade = facade,
-        catalog = SourceCatalogClient(networkConfig = networkConfig),
-        installer = ExtensionInstaller(networkConfig = networkConfig),
-        pageLoader = PageImageLoader(networkConfig = networkConfig),
-        downloads = boot.downloads,
-        networkConfig = networkConfig,
-    )
-    val baseUrl = server.start()
-
-    val appState = AppState(facade = facade, imageBaseUrl = baseUrl, sourcesGate = sourcesGate)
+    val server = HelperMain.createServer(boot)
+    val appState = AppState(facade = boot.facade, imageBaseUrl = server.start())
 
     Runtime.getRuntime().addShutdownHook(Thread { server.stop() })
 

@@ -43,13 +43,7 @@ import com.nyora.windows.ui.theme.NyoraTokens
 import com.nyora.windows.ui.theme.SectionHeader
 import com.nyora.windows.ui.theme.glassCard
 
-/**
- * Bundled, self-contained demo shown in Explore until a real source repository is
- * added. It's a small tour of original Nyora content — no network, no third-party
- * material — so the app is demonstrably functional (browse + read) with nothing
- * infringing shipped. Once a valid repository is added (Settings ▸ Source
- * repository), `repositoryActive` flips true and the real sources replace this.
- */
+/** Bundled, self-contained sample content retained for preview-only surfaces. */
 
 private data class DemoPage(val heading: String, val body: String)
 
@@ -86,9 +80,9 @@ private val DEMO_LIBRARY = listOf(
         subtitle = "Guide",
         cover = "源",
         pages = listOf(
-            DemoPage("Bring your own sources", "Nyora ships without any sources of its own. You add them by pointing the app at a source repository you trust."),
-            DemoPage("How to add one", "Open Settings ▸ Source repository, paste your repository link, and choose Add. Your sources appear here in Explore."),
-            DemoPage("That's it", "Once a repository is added, this demo steps aside and your real library takes over."),
+            DemoPage("Bundled sources", "Nyora includes a DataDriven catalogue so Explore is ready as soon as the app starts."),
+            DemoPage("Choose a catalogue", "Open Settings ▸ Sources to use a different HTTPS DataDriven catalogue."),
+            DemoPage("Stay in control", "Catalogue changes are checked by Nyora before the new source list is saved."),
         ),
     ),
 )
@@ -179,7 +173,7 @@ private fun DemoReaderView(m: DemoManga, onBack: () -> Unit) {
                 }
             }
             Text(
-                "This is a demo. Add a source repository in Settings to read your own library.",
+                "This preview is sample content. Open Explore to browse the bundled DataDriven sources.",
                 color = NyoraTokens.onSurfaceFaint, fontSize = 12.sp,
                 modifier = Modifier.padding(top = 8.dp),
             )

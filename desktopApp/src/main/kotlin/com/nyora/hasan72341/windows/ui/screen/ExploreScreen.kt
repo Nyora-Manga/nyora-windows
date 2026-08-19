@@ -64,13 +64,6 @@ import com.nyora.hasan72341.shared.model.MangaSource
  */
 @Composable
 fun ExploreScreen(state: AppState) {
-    // No sources are exposed until a source repository is added. Until then,
-    // Explore shows the bundled demo library (the "add repository" link lives in
-    // Settings ▸ Source repository). Once a repo is active, real sources replace it.
-    if (!state.repositoryActive) {
-        DemoLibraryView(state)
-        return
-    }
     Row(
         modifier = Modifier.fillMaxSize().padding(24.dp),
         horizontalArrangement = Arrangement.spacedBy(20.dp),
@@ -83,65 +76,6 @@ fun ExploreScreen(state: AppState) {
             state = state,
             modifier = Modifier.weight(0.7f).fillMaxHeight(),
         )
-    }
-}
-
-// ── Source repository prompt ────────────────────────────────────────────────────
-
-@Composable
-private fun NoRepositoryView(state: AppState) {
-    val accent = MaterialTheme.colorScheme.primary
-    var link by remember { mutableStateOf(state.repositoryUrl) }
-    fun submit() { if (!state.repoLoading) state.addSourceRepository(link) }
-
-    Box(Modifier.fillMaxSize().padding(24.dp), contentAlignment = Alignment.Center) {
-        Column(
-            horizontalAlignment = Alignment.CenterHorizontally,
-            verticalArrangement = Arrangement.spacedBy(14.dp),
-            modifier = Modifier.widthIn(max = 460.dp),
-        ) {
-            Icon(Icons.Rounded.Add, contentDescription = null, tint = accent, modifier = Modifier.size(38.dp))
-            Text(
-                "Add a source repository",
-                style = MaterialTheme.typography.titleLarge,
-                fontWeight = FontWeight.Bold,
-            )
-            Text(
-                "Paste a source repository link to load its sources.",
-                style = MaterialTheme.typography.bodyMedium,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
-            Row(
-                modifier = Modifier.fillMaxWidth()
-                    .glassOverlay(shape = RoundedCornerShape(12.dp))
-                    .padding(start = 14.dp, end = 6.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                BasicTextField(
-                    value = link,
-                    onValueChange = { link = it; if (state.repoError != null) state.repoError = null },
-                    singleLine = true,
-                    textStyle = LocalTextStyle.current.copy(color = MaterialTheme.colorScheme.onSurface),
-                    cursorBrush = SolidColor(accent),
-                    modifier = Modifier.weight(1f).padding(vertical = 13.dp),
-                    keyboardActions = KeyboardActions(onDone = { submit() }),
-                    decorationBox = { inner ->
-                        if (link.isEmpty()) {
-                            Text("https://…", color = MaterialTheme.colorScheme.onSurfaceVariant)
-                        }
-                        inner()
-                    },
-                )
-                if (state.repoLoading) {
-                    CircularProgressIndicator(Modifier.size(18.dp).padding(end = 8.dp), strokeWidth = 2.dp, color = accent)
-                } else {
-                    TextButton(onClick = { submit() }) { Text("Add") }
-                }
-            }
-            state.repoError?.let { err ->
-                Text(err, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
-            }
-        }
     }
 }
 
