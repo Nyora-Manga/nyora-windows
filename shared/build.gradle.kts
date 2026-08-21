@@ -7,8 +7,20 @@ plugins {
     id("app.cash.sqldelight")
 }
 
-// Compile the sibling DataDriven runtime directly, rather than the legacy nested checkout.
-val dataDrivenRoot = rootProject.projectDir.resolve("../nyora-shared-datadriven")
+// Prefer the workspace checkout during cross-repo development; standalone clones and CI use the
+// pinned submodule so release builds remain reproducible.
+val siblingDataDrivenRoot = rootProject.projectDir.resolve("../nyora-shared-datadriven")
+val usePinnedDataDriven = providers.gradleProperty("nyoraSharedUsePinned")
+    .map(String::toBoolean)
+    .getOrElse(false)
+val dataDrivenRoot = if (!usePinnedDataDriven && siblingDataDrivenRoot.resolve("src").isDirectory) {
+    siblingDataDrivenRoot
+} else {
+    rootProject.projectDir.resolve("nyora-shared")
+}
+check(dataDrivenRoot.resolve("src").isDirectory) {
+    "Missing nyora-shared-datadriven sources at $dataDrivenRoot; initialize the nyora-shared submodule"
+}
 val sharedSrc = dataDrivenRoot.resolve("src").path
 val dataDrivenResDir = layout.buildDirectory.dir("generated/datadriven-res")
 
@@ -48,8 +60,6 @@ kotlin {
             dependencies {
                 implementation("org.jetbrains.kotlinx:kotlinx-coroutines-core:1.10.2")
                 implementation("org.jetbrains.kotlinx:kotlinx-serialization-json:1.9.0")
-                // Mihon-compatible .tachibk backups are protobuf-encoded.
-                implementation("org.jetbrains.kotlinx:kotlinx-serialization-protobuf:1.9.0")
                 implementation("org.jetbrains.kotlinx:kotlinx-datetime:0.6.1")
                 implementation("app.cash.sqldelight:runtime:2.1.0")
                 implementation("app.cash.sqldelight:coroutines-extensions:2.1.0")
