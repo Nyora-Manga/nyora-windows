@@ -34,6 +34,9 @@ import com.nyora.windows.bridge.SupabaseOkResponse
 import com.nyora.windows.bridge.SupabaseStatusResponse
 import com.nyora.windows.bridge.SuggestionsResponse
 import com.nyora.windows.bridge.SyncSignInResponse
+import com.nyora.windows.bridge.BackupRestoreMode
+import com.nyora.windows.bridge.BackupRestorePlanDto
+import com.nyora.windows.bridge.BackupRestoreResultDto
 import com.nyora.windows.ai.AiMode
 import com.nyora.windows.ai.AiEndpointPolicy
 import com.nyora.windows.ai.AiRefinement
@@ -102,6 +105,56 @@ enum class NavDest {
 enum class ReaderMode { PAGED, WEBTOON, VERTICAL }
 
 enum class ExploreMode { POPULAR, LATEST, SEARCH }
+
+fun withNyoraBackupExtension(path: String): String =
+    if (path.endsWith(".nyorabk", ignoreCase = true)) path else "$path.nyorabk"
+
+class BackupRestoreSession(
+    private val readBackup: suspend (String) -> ByteArray,
+    private val planBackup: suspend (ByteArray, BackupRestoreMode) -> BackupRestorePlanDto,
+    private val applyBackup: suspend (ByteArray, BackupRestoreMode) -> BackupRestoreResultDto,
+) {
+    private var archiveBytes: ByteArray? = null
+    var path: String? = null
+        private set
+    var mode: BackupRestoreMode = BackupRestoreMode.Merge
+        private set
+    var plan: BackupRestorePlanDto? = null
+        private set
+
+    suspend fun preview(path: String, mode: BackupRestoreMode = BackupRestoreMode.Merge): BackupRestorePlanDto {
+        require(path.endsWith(".nyorabk", ignoreCase = true)) { "Choose a .nyorabk backup file." }
+        clear()
+        this.path = path
+        this.mode = mode
+        val bytes = readBackup(path)
+        val planned = planBackup(bytes, mode)
+        archiveBytes = bytes
+        plan = planned
+        return planned
+    }
+
+    suspend fun changeMode(mode: BackupRestoreMode): BackupRestorePlanDto {
+        val bytes = checkNotNull(archiveBytes) { "Preview a backup before choosing a restore mode." }
+        if (this.mode == mode) return checkNotNull(plan)
+        this.mode = mode
+        plan = null
+        return planBackup(bytes, mode).also { plan = it }
+    }
+
+    suspend fun apply(): BackupRestoreResultDto {
+        val bytes = checkNotNull(archiveBytes) { "Preview a backup before restoring it." }
+        checkNotNull(plan) { "Wait for the backup preview before restoring it." }
+        return applyBackup(bytes, mode)
+    }
+
+    fun clear() {
+        archiveBytes = null
+        path = null
+        mode = BackupRestoreMode.Merge
+        plan = null
+    }
+}
 
 class AppState(
     val facade: NyoraFacade,
@@ -2084,25 +2137,95 @@ class AppState(
 
     // ── Backup ────────────────────────────────────────────────────────────────────
 
+    var backupRestorePath by mutableStateOf<String?>(null)
+        private set
+    var backupRestoreMode by mutableStateOf(BackupRestoreMode.Merge)
+        private set
+    var backupRestorePlan by mutableStateOf<BackupRestorePlanDto?>(null)
+        private set
+    var backupRestoreResult by mutableStateOf<BackupRestoreResultDto?>(null)
+        private set
+    var backupRestoreBusy by mutableStateOf(false)
+        private set
+    var backupRestoreError by mutableStateOf<String?>(null)
+        private set
+
+    private val backupRestoreSession = BackupRestoreSession(
+        readBackup = { path -> withContext(Dispatchers.IO) { File(path).readBytes() } },
+        planBackup = { bytes, mode ->
+            http.parse(http.postBytes("/backup/plan?mode=${mode.queryValue}", bytes).decodeToString())
+        },
+        applyBackup = { bytes, mode ->
+            http.parse(http.postBytes("/backup/import?mode=${mode.queryValue}", bytes).decodeToString())
+        },
+    )
+
     fun exportBackup(path: String) {
         scope.launch {
             runCatching {
-                val body = http.get("/backup/export")
-                withContext(Dispatchers.IO) { File(path).writeText(body) }
+                val body = http.getBytes("/backup/export")
+                withContext(Dispatchers.IO) { File(withNyoraBackupExtension(path)).writeBytes(body) }
                 showStatus("Backup exported.")
             }.onFailure { showStatus("Export failed: ${it.message}") }
         }
     }
 
-    fun importBackup(path: String) {
+    fun previewBackup(path: String) {
+        if (backupRestoreBusy) return
+        backupRestorePath = path
+        backupRestoreMode = BackupRestoreMode.Merge
+        backupRestorePlan = null
+        backupRestoreResult = null
+        backupRestoreError = null
+        backupRestoreBusy = true
         scope.launch {
-            runCatching {
-                val content = withContext(Dispatchers.IO) { File(path).readText() }
-                http.post("/backup/import", content)
-                refreshLibrary()
-                showStatus("Backup imported.")
-            }.onFailure { showStatus("Import failed: ${it.message}") }
+            runCatching { backupRestoreSession.preview(path) }
+                .onSuccess { backupRestorePlan = it }
+                .onFailure { backupRestoreError = it.message ?: "Backup preview failed." }
+            backupRestoreBusy = false
         }
+    }
+
+    fun changeBackupRestoreMode(mode: BackupRestoreMode) {
+        if (backupRestoreBusy || backupRestorePath == null || mode == backupRestoreMode) return
+        backupRestoreMode = mode
+        backupRestorePlan = null
+        backupRestoreResult = null
+        backupRestoreError = null
+        backupRestoreBusy = true
+        scope.launch {
+            runCatching { backupRestoreSession.changeMode(mode) }
+                .onSuccess { backupRestorePlan = it }
+                .onFailure { backupRestoreError = it.message ?: "Backup preview failed." }
+            backupRestoreBusy = false
+        }
+    }
+
+    fun applyBackupRestore() {
+        if (backupRestoreBusy || backupRestorePlan == null) {
+            showStatus("Preview the backup before restoring it.")
+            return
+        }
+        backupRestoreError = null
+        backupRestoreBusy = true
+        scope.launch {
+            runCatching { backupRestoreSession.apply() }.onSuccess { result ->
+                backupRestoreResult = result
+                refreshLibrary()
+                showStatus("Backup restored: ${result.applied.values.sum()} items applied.")
+            }.onFailure { backupRestoreError = it.message ?: "Restore failed." }
+            backupRestoreBusy = false
+        }
+    }
+
+    fun dismissBackupRestore() {
+        if (backupRestoreBusy) return
+        backupRestoreSession.clear()
+        backupRestorePath = null
+        backupRestoreMode = BackupRestoreMode.Merge
+        backupRestorePlan = null
+        backupRestoreResult = null
+        backupRestoreError = null
     }
 
     // ── Trackers: AniList ──────────────────────────────────────────────────────────

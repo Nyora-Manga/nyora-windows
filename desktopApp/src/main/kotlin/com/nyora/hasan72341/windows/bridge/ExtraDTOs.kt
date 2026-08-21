@@ -1,6 +1,7 @@
 package com.nyora.windows.bridge
 
 import com.nyora.hasan72341.shared.model.Manga
+import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 
 // ---------------------------------------------------------------------------
@@ -222,14 +223,41 @@ data class MangaPrefsDto(
     val present: Boolean = false,
 )
 
-// ----- /backup/import (POST) -----
-// handleBackupImport returns { ok, importedFavourites, importedHistory }.
-// (See note on /backup/export below — export returns raw JSON, no DTO.)
+// ----- /backup/plan + /backup/import (POST, application/vnd.nyora.backup) -----
 @Serializable
-data class BackupImportResultDto(
+enum class BackupRestoreMode(val queryValue: String) {
+    @SerialName("merge")
+    Merge("merge"),
+
+    @SerialName("replace")
+    Replace("replace"),
+}
+
+@Serializable
+data class BackupRestoreSectionPlanDto(
+    val additions: Int = 0,
+    val updates: Int = 0,
+    val deletions: Int = 0,
+    val unchanged: Int = 0,
+)
+
+@Serializable
+data class BackupRestorePlanDto(
+    val mode: BackupRestoreMode,
+    val archiveId: String,
+    val createdAt: String,
+    val platform: String,
+    val sections: Map<String, BackupRestoreSectionPlanDto> = emptyMap(),
+    val unresolvedSources: List<String> = emptyList(),
+    val omissions: Map<String, Int> = emptyMap(),
+    val warnings: List<String> = emptyList(),
+)
+
+@Serializable
+data class BackupRestoreResultDto(
     val ok: Boolean = false,
-    val importedFavourites: Int = 0,
-    val importedHistory: Int = 0,
+    val plan: BackupRestorePlanDto,
+    val applied: Map<String, Int> = emptyMap(),
 )
 
 // ----- /ota/status (GET) + /ota/check (POST) -----

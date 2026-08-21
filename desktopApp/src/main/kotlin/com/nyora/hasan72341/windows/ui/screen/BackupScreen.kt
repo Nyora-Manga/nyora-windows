@@ -29,6 +29,8 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.nyora.windows.AppState
+import com.nyora.windows.withNyoraBackupExtension
+import com.nyora.windows.bridge.BackupRestoreMode
 import com.nyora.windows.ui.theme.*
 import com.nyora.hasan72341.shared.repository.SqlDelightLibraryRepository
 import kotlinx.coroutines.Dispatchers
@@ -60,9 +62,6 @@ import javax.swing.filechooser.FileNameExtensionFilter
 fun BackupScreen(state: AppState, onBack: () -> Unit) {
     val scope = rememberCoroutineScope()
     val accentColor = LocalNyoraAccent.current.color
-
-    // State for the import confirmation dialog
-    var pendingImportPath by remember { mutableStateOf<String?>(null) }
 
     // Status message to display below the tiles (mirrors state.statusMessage)
     val statusMsg = state.statusMessage
@@ -112,7 +111,7 @@ fun BackupScreen(state: AppState, onBack: () -> Unit) {
             // EXPORT tile
             BackupActionTile(
                 title = "Export Backup",
-                description = "Save your full library — favourites, history, bookmarks and categories — to a JSON file.",
+                description = "Save your portable library archive as a .nyorabk file.",
                 icon = Icons.Outlined.Upload,
                 actionLabel = "Export",
                 accentColor = accentColor,
@@ -129,7 +128,7 @@ fun BackupScreen(state: AppState, onBack: () -> Unit) {
             // IMPORT tile
             BackupActionTile(
                 title = "Import Backup",
-                description = "Restore a previously exported JSON backup. This will overwrite your current library data.",
+                description = "Validate and preview a .nyorabk archive, then merge it or replace local data.",
                 icon = Icons.Outlined.Download,
                 actionLabel = "Import",
                 accentColor = accentColor,
@@ -137,7 +136,7 @@ fun BackupScreen(state: AppState, onBack: () -> Unit) {
                     scope.launch {
                         val path = pickOpenPath()
                         if (path != null) {
-                            pendingImportPath = path
+                            state.previewBackup(path)
                         }
                     }
                 },
@@ -171,15 +170,8 @@ fun BackupScreen(state: AppState, onBack: () -> Unit) {
     }
 
     // ── Import confirmation dialog ────────────────────────────────────────────────
-    if (pendingImportPath != null) {
-        ImportConfirmDialog(
-            onConfirm = {
-                val path = pendingImportPath!!
-                pendingImportPath = null
-                state.importBackup(path)
-            },
-            onDismiss = { pendingImportPath = null },
-        )
+    if (state.backupRestorePath != null) {
+        ImportConfirmDialog(state)
     }
 }
 
@@ -631,16 +623,13 @@ private fun BackupActionTile(
 // ImportConfirmDialog
 // -------------------------------------------------------------------------------------
 
-/**
- * Alert dialog that warns the user the import will overwrite their existing library.
- */
+/** Validate first, then require an explicit merge/replace choice before applying. */
 @Composable
-private fun ImportConfirmDialog(
-    onConfirm: () -> Unit,
-    onDismiss: () -> Unit,
-) {
+private fun ImportConfirmDialog(state: AppState) {
+    val result = state.backupRestoreResult
+    val plan = state.backupRestorePlan
     AlertDialog(
-        onDismissRequest = onDismiss,
+        onDismissRequest = state::dismissBackupRestore,
         containerColor = NyoraTokens.surface1,
         shape = RoundedCornerShape(24.dp),
         icon = {
@@ -653,39 +642,107 @@ private fun ImportConfirmDialog(
         },
         title = {
             Text(
-                text = "Overwrite Library?",
+                text = if (result == null) "Preview Restore" else "Restore Complete",
                 fontWeight = FontWeight.ExtraBold,
                 color = NyoraTokens.onSurfaceHigh,
             )
         },
         text = {
-            Text(
-                text = "Importing a backup will replace your current favourites, history, bookmarks and categories. This action cannot be undone.",
-                color = NyoraTokens.onSurfaceBody,
-                style = MaterialTheme.typography.bodyMedium,
-            )
+            Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                Text(
+                    text = state.backupRestorePath.orEmpty().substringAfterLast(java.io.File.separatorChar),
+                    color = NyoraTokens.onSurfaceBody,
+                    style = MaterialTheme.typography.bodyMedium,
+                )
+                if (result == null) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        RestoreModeOption("Merge", BackupRestoreMode.Merge, state)
+                        Spacer(Modifier.width(16.dp))
+                        RestoreModeOption("Replace", BackupRestoreMode.Replace, state)
+                    }
+                }
+                when {
+                    state.backupRestoreBusy -> Row(verticalAlignment = Alignment.CenterVertically) {
+                        CircularProgressIndicator(Modifier.size(20.dp), strokeWidth = 2.dp)
+                        Spacer(Modifier.width(10.dp))
+                        Text("Validating archive…", color = NyoraTokens.onSurfaceBody)
+                    }
+                    state.backupRestoreError != null -> Text(
+                        state.backupRestoreError.orEmpty(),
+                        color = MaterialTheme.colorScheme.error,
+                    )
+                    result != null -> AppliedCounts(result.applied)
+                    plan != null -> {
+                        Text("Planned changes", fontWeight = FontWeight.Bold, color = NyoraTokens.onSurfaceHigh)
+                        plan.sections.toSortedMap().forEach { (section, counts) ->
+                            Text(
+                                "$section: +${counts.additions}, ${counts.updates} updated, " +
+                                    "${counts.deletions} removed, ${counts.unchanged} unchanged",
+                                color = NyoraTokens.onSurfaceBody,
+                                style = MaterialTheme.typography.bodySmall,
+                            )
+                        }
+                        if (plan.unresolvedSources.isNotEmpty()) {
+                            Text(
+                                "Unresolved sources: ${plan.unresolvedSources.joinToString()}",
+                                color = MaterialTheme.colorScheme.error,
+                                style = MaterialTheme.typography.bodySmall,
+                            )
+                        }
+                        plan.warnings.forEach { warning ->
+                            Text(warning, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
+                        }
+                    }
+                }
+            }
         },
         confirmButton = {
             Button(
-                onClick = onConfirm,
+                onClick = if (result == null) state::applyBackupRestore else state::dismissBackupRestore,
+                enabled = result != null || (plan != null && !state.backupRestoreBusy),
                 shape = RoundedCornerShape(12.dp),
                 colors = ButtonDefaults.buttonColors(
                     containerColor = LocalNyoraAccent.current.color,
                     contentColor = androidx.compose.ui.graphics.Color.White,
                 ),
             ) {
-                Text("Import", fontWeight = FontWeight.Bold)
+                Text(if (result == null) "Restore" else "Done", fontWeight = FontWeight.Bold)
             }
         },
         dismissButton = {
             TextButton(
-                onClick = onDismiss,
+                onClick = state::dismissBackupRestore,
+                enabled = !state.backupRestoreBusy,
                 shape = RoundedCornerShape(12.dp),
             ) {
                 Text("Cancel", color = NyoraTokens.onSurfaceMuted)
             }
         },
     )
+}
+
+@Composable
+private fun RestoreModeOption(label: String, mode: BackupRestoreMode, state: AppState) {
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        RadioButton(
+            selected = state.backupRestoreMode == mode,
+            onClick = { state.changeBackupRestoreMode(mode) },
+            enabled = !state.backupRestoreBusy,
+        )
+        Text(label, color = NyoraTokens.onSurfaceBody)
+    }
+}
+
+@Composable
+private fun AppliedCounts(applied: Map<String, Int>) {
+    Text("Applied changes", fontWeight = FontWeight.Bold, color = NyoraTokens.onSurfaceHigh)
+    if (applied.isEmpty()) {
+        Text("No rows needed changes.", color = NyoraTokens.onSurfaceBody)
+    } else {
+        applied.toSortedMap().forEach { (section, count) ->
+            Text("$section: $count", color = NyoraTokens.onSurfaceBody)
+        }
+    }
 }
 
 // -------------------------------------------------------------------------------------
@@ -704,16 +761,11 @@ private suspend fun pickSavePath(): String? = withContext(Dispatchers.IO) {
     SwingUtilities.invokeAndWait {
         val chooser = JFileChooser().apply {
             dialogTitle = "Export Nyora Backup"
-            selectedFile = java.io.File("nyora-backup.json")
-            fileFilter = FileNameExtensionFilter("JSON Backup (*.json)", "json")
+            selectedFile = java.io.File("nyora-backup.nyorabk")
+            fileFilter = FileNameExtensionFilter("Nyora Backup (*.nyorabk)", "nyorabk")
         }
         if (chooser.showSaveDialog(null) == JFileChooser.APPROVE_OPTION) {
-            var file = chooser.selectedFile
-            // Ensure the .json extension is appended if the user omitted it.
-            if (!file.name.endsWith(".json", ignoreCase = true)) {
-                file = java.io.File(file.absolutePath + ".json")
-            }
-            result = file.absolutePath
+            result = withNyoraBackupExtension(chooser.selectedFile.absolutePath)
         }
     }
     result
@@ -729,7 +781,7 @@ private suspend fun pickOpenPath(): String? = withContext(Dispatchers.IO) {
     SwingUtilities.invokeAndWait {
         val chooser = JFileChooser().apply {
             dialogTitle = "Import Nyora Backup"
-            fileFilter = FileNameExtensionFilter("JSON Backup (*.json)", "json")
+            fileFilter = FileNameExtensionFilter("Nyora Backup (*.nyorabk)", "nyorabk")
         }
         if (chooser.showOpenDialog(null) == JFileChooser.APPROVE_OPTION) {
             result = chooser.selectedFile.absolutePath

@@ -33,12 +33,25 @@ class NyoraHttpClient(private val baseUrl: String) {
         execute(req)
     }
 
+    suspend fun getBytes(path: String): ByteArray = withContext(Dispatchers.IO) {
+        val req = Request.Builder().url("$baseUrl$path").get().build()
+        executeBytes(req)
+    }
+
     suspend fun post(path: String, body: String = "{}"): String = withContext(Dispatchers.IO) {
         val req = Request.Builder()
             .url("$baseUrl$path")
             .post(body.toRequestBody("application/json".toMediaType()))
             .build()
         execute(req)
+    }
+
+    suspend fun postBytes(path: String, body: ByteArray): ByteArray = withContext(Dispatchers.IO) {
+        val req = Request.Builder()
+            .url("$baseUrl$path")
+            .post(body.toRequestBody("application/vnd.nyora.backup".toMediaType()))
+            .build()
+        executeBytes(req)
     }
 
     suspend fun delete(path: String): String = withContext(Dispatchers.IO) {
@@ -56,11 +69,14 @@ class NyoraHttpClient(private val baseUrl: String) {
         json.encodeToString(buildJsonArray { ids.forEach { add(JsonPrimitive(it)) } }),
     )
 
-    private fun execute(request: Request): String = http.newCall(request).execute().use { response ->
-        val body = response.body?.string().orEmpty()
+    private fun execute(request: Request): String = executeBytes(request).decodeToString()
+
+    private fun executeBytes(request: Request): ByteArray = http.newCall(request).execute().use { response ->
+        val body = response.body?.bytes() ?: byteArrayOf()
         if (response.isSuccessful) return body
         throw IOException(
-            "Nyora helper rejected request (${response.code} ${response.message}): ${helperResponseMessage(body)}",
+            "Nyora helper rejected request (${response.code} ${response.message}): " +
+                helperResponseMessage(body.decodeToString()),
         )
     }
 
