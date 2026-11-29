@@ -179,10 +179,9 @@ data class SyncSignInResponse(
     val error: String? = null,
 )
 
-// ----- /supabase/* (GET + POST) -----
-// These endpoints are implemented by the shared helper and sync through the
-// Supabase nyora-sync edge function. Google OAuth happens in the desktop app,
-// then /supabase/signin exchanges the resulting ID token for a Supabase session.
+// ----- /nyorasync/* (GET + POST) -----
+// These endpoints are implemented by the shared helper and authenticate against
+// the current Nyora Sync OAuth2 service with email/password credentials.
 @Serializable
 data class SupabaseStatusResponse(
     val isConfigured: Boolean = false,
