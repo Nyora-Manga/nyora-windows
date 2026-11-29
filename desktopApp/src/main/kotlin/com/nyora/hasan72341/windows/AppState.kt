@@ -2336,7 +2336,7 @@ class AppState(
     // ── "For You" feed (MangaBaka discovery) ─────────────────────────────────────
     //
     // AniList disabled its public API, so the Discover feed now comes from the
-    // MangaBaka series database (https://api.mangabaka.dev) — NOT the Nyora proxy
+    // MangaBaka series database (https://api.mangabaka.org) — NOT the Nyora proxy
     // and NOT imageBaseUrl. MangaBaka is search-first (no trending endpoint), so
     // we fetch a broad manga search (`q=a`), keep only safe content, filter out
     // junk/placeholder entries, then rank client-side by global popularity and
@@ -2348,7 +2348,7 @@ class AppState(
         anilistFeedLoading = true
         scope.launch {
             runCatching {
-                val url = "https://api.mangabaka.dev/v1/series/search" +
+                val url = "https://api.mangabaka.org/v1/series/search" +
                     "?q=a&type=manga&content_rating=safe&limit=30"
                 val raw = withContext(Dispatchers.IO) {
                     val req = Request.Builder()

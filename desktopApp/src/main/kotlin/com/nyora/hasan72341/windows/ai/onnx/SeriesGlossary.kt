@@ -138,7 +138,7 @@ object SeriesGlossary {
 
     private suspend fun mangaBakaResolve(q: String): MangaBaka? {
         val root = getJson(
-            "https://api.mangabaka.dev/v1/series/search?q=" +
+            "https://api.mangabaka.org/v1/series/search?q=" +
                 java.net.URLEncoder.encode(q, "UTF-8") + "&limit=1",
         ) ?: return null
         val item = root.obj()?.get("data")?.arr()?.firstOrNull()?.obj() ?: return null

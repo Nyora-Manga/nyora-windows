@@ -322,7 +322,7 @@ data class AniListFeedResponse(
     val data: AniListFeedData = AniListFeedData(),
 )
 
-// ----- MangaBaka discovery feed (DIRECT to https://api.mangabaka.dev) -----
+// ----- MangaBaka discovery feed (DIRECT to https://api.mangabaka.org) -----
 // AniList disabled its public API, so the "For You" / Discover feed now comes
 // from the MangaBaka series database. Its API is search-first (there is NO
 // trending/sort endpoint), so we fetch a broad manga search and rank the
