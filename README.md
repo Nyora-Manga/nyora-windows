@@ -12,3 +12,5 @@ Choose `win-x64` for Intel/AMD or `win-arm64` for Windows on ARM. Java, Chromium
 This repository contains download pointers only. Desktop development has moved entirely to Electron in **nyora-desktop**; the previous native desktop clients are deprecated. Back up your data before migrating.
 
 A small workflow calls the central release automation to mirror this platform’s two architectures with SHA-256 verification. It checks approximately every 15 minutes after a complete six-target release; GitHub may delay scheduled runs. No application source or release scripts are maintained here.
+
+The retired native client source, including the uncommitted work it had when it was retired, is preserved at tag `native-client-final`. It is not built or maintained.
